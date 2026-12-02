@@ -22,11 +22,7 @@ class TestWordPasting(unittest.TestCase):
                                           [1] * len(string.ascii_letters))
         self.assertEqual(1, len(shuffled))
         self.assertEqual(len(verse_tokens[0]), len(shuffled[0]))
-        # Single-character tokens are left unchanged; all others are replaced
-        self.assertTrue(all([verse_tokens[0][i] == shuffled[0][i] for i in range(len(shuffled[0]))
-                             if len(verse_tokens[0][i]) == 1]))
-        self.assertTrue(all([verse_tokens[0][i] != shuffled[0][i] for i in range(len(shuffled[0]))
-                             if len(verse_tokens[0][i]) > 1]))
+        self.assertTrue(all([verse_tokens[0][i] != shuffled[0][i] for i in range(len(shuffled[0]))]))
         self.assertTrue(all([len(verse_tokens[0][i]) == len(shuffled[0][i]) \
                              for i in range(len(shuffled[0]))]))
         self.assertEqual(shuffled[0][3], shuffled[0][5])
