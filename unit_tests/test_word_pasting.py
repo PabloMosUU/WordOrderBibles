@@ -7,6 +7,7 @@ from wordorderbibles import compression_entropy
 import word_pasting as wp
 import unittest
 
+import random
 import string
 
 # TODO: replace by mocking
@@ -102,12 +103,91 @@ class TestWordPasting(unittest.TestCase):
         self.assertEqual(expected, joined)
 
     def test_create_word_pasted_sets(self):
+        # Learning merges on a set and applying them to the same set reproduces the old create_word_pasted_sets
         id_verses = {0: [['I', 'am', 'here', 'I', 'am']], 1: [['I am here']]}
         steps_to_save = {0, 1}
-        word_pasted_sets = wp.create_word_pasted_sets(id_verses, steps_to_save)
+        merges = wp.get_merge_order(id_verses, steps_to_save)
+        self.assertEqual({0: ['I am'], 1: []}, merges)
+        word_pasted_sets = wp.create_pasted_test_set(id_verses, steps_to_save, merges)
         expected = {0: {0: [['I', 'am', 'here', 'I', 'am']], 1: [['I am', 'here', 'I am']]},
                     1: {0: [['I am here']]}}
         self.assertEqual(expected, word_pasted_sets)
+
+    def test_create_pasted_test_set_uses_training_merges(self):
+        train = {0: [['the', 'lord', 'said'], ['the', 'lord', 'came']]}
+        test = {0: [['and', 'the', 'lord', 'said'], ['lord', 'the']]}
+        merges = wp.get_merge_order(train, {0, 1, 2})
+        self.assertEqual({0: ['the lord', 'the lord said']}, merges)
+        pasted = wp.create_pasted_test_set(test, {0, 1, 2}, merges)
+        expected = {0: {0: [['and', 'the', 'lord', 'said'], ['lord', 'the']],
+                        1: [['and', 'the lord', 'said'], ['lord', 'the']],
+                        2: [['and', 'the lord said'], ['lord', 'the']]}}
+        self.assertEqual(expected, pasted)
+        # The input is not modified
+        self.assertEqual([['and', 'the', 'lord', 'said'], ['lord', 'the']], test[0])
+
+    def test_create_pasted_test_set_stops_when_merges_run_out(self):
+        pasted = wp.create_pasted_test_set({0: [['a', 'b', 'c']]}, {0, 1, 5}, {0: ['a b']})
+        self.assertEqual({0: {0: [['a', 'b', 'c']], 1: [['a b', 'c']]}}, pasted)
+
+    def test_create_pasted_test_set_matches_apply_merge(self):
+        # Same result as applying every merge to every verse, including merged tokens that contain spaces
+        rng = random.Random(0)
+        for _ in range(300):
+            vocab = rng.choice([['a', 'b'], ['a', 'a a', 'b'], list('abcde')])
+            make = lambda: [[rng.choice(vocab) for _ in range(rng.randint(0, 10))] for _ in range(rng.randint(1, 5))]
+            train, test = make(), make()
+            steps = set(rng.sample(range(0, 12), rng.randint(1, 5)))
+            merges = wp.learn_merges(train, max(steps))
+            expected, last = {}, test
+            if 0 in steps:
+                expected[0] = test
+            for n, bigram in enumerate(merges, 1):
+                last = wp.apply_merge(last, bigram)
+                if n in steps:
+                    expected[n] = last
+            self.assertEqual({0: expected}, wp.create_pasted_test_set({0: test}, steps, {0: merges}))
+
+    @staticmethod
+    def reference_merges(verses, max_merges):
+        # The original algorithm: rebuild all bigram counts at every step
+        last, merges = [list(v) for v in verses], []
+        for _ in range(max_merges):
+            last, top = wp.replace_and_get_top_bigram(last)
+            if top is None:
+                break
+            merges.append(top)
+        return merges
+
+    def test_learn_merges_tie_break(self):
+        # All bigrams occur once: the one that occurs first in the corpus wins
+        self.assertEqual(['x y', 'x y p', 'x y p q'], wp.learn_merges([['x', 'y', 'p', 'q']], 10))
+
+    def test_learn_merges_overlapping(self):
+        # "a a a" counts "a a" twice, and merges left to right
+        self.assertEqual(['a a', 'a a a'], wp.learn_merges([['a', 'a', 'a']], 10))
+
+    def test_learn_merges_max_merges(self):
+        self.assertEqual(['x y'], wp.learn_merges([['x', 'y', 'p', 'q']], 1))
+        self.assertEqual([], wp.learn_merges([['x'], []], 10))
+
+    def test_learn_merges_does_not_modify_input(self):
+        verses = [['a', 'b', 'a', 'b'], ['a', 'b']]
+        wp.learn_merges(verses, 10)
+        self.assertEqual([['a', 'b', 'a', 'b'], ['a', 'b']], verses)
+
+    def test_learn_merges_matches_reference(self):
+        verses = ['in the beginning was the word and the word was with god'.split(),
+                  'and the word was god'.split(),
+                  'the same was in the beginning with god'.split()]
+        self.assertEqual(self.reference_merges(verses, 100), wp.learn_merges(verses, 100))
+        rng = random.Random(0)
+        for _ in range(500):
+            # Small vocabularies give many ties, overlaps and string collisions ("a a" + "b" vs "a" + "a b")
+            vocab = rng.choice([['a'], ['a', 'b'], ['a', 'a a', 'b'], list('abcdefg')])
+            verses = [[rng.choice(vocab) for _ in range(rng.randint(0, 12))] for _ in range(rng.randint(1, 8))]
+            max_merges = rng.choice([1, 3, 10, 1000])
+            self.assertEqual(self.reference_merges(verses, max_merges), wp.learn_merges(verses, max_merges))
 
 
 if __name__ == "__main__":
