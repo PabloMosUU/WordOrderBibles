@@ -5,7 +5,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import unittest
 import word_splitting
-from wordorderbibles.util import Token
+# Import Token the same way word_splitting does; otherwise Python loads two separate Token classes that never compare equal
+from src.wordorderbibles.util import Token
 
 
 class TestBpe(unittest.TestCase):
