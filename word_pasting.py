@@ -128,20 +128,108 @@ def replace_and_get_top_bigram(verses: list, given_bigram=None) -> list:
     else:
         return merge_positions(verses, bigram_positions[top_bigram]), top_bigram
 
+def learn_merges(verses: list, max_merges: int) -> list:
+    """
+    Learn up to max_merges bigram merges from a list of tokenized verses.
+
+    Gives the same merges, in the same order, as calling replace_and_get_top_bigram repeatedly, but counts
+    bigrams incrementally: the counts are built once, and each merge only updates the pairs next to the
+    positions it merges. A merge then costs time proportional to the bigram's frequency instead of the
+    corpus size.
+
+    Matches the original exactly, including:
+    - bigrams are keyed by the string left + ' ' + right (so different token pairs that spell the same
+      string are counted together, as before);
+    - overlapping occurrences all count (e.g. "a a a" counts "a a" twice), and merging is greedy left to right;
+    - ties are broken like max() over a dict built by scanning the corpus: the bigram whose first
+      occurrence in the current corpus comes earliest wins.
+    """
+    import heapq
+
+    # Flatten tokens into a doubly linked list. A token's id is its position in the original corpus, and a
+    # merged token keeps the id of its left part, so sorting by id always gives current corpus order.
+    val, nxt, prv = [], [], []
+    for verse in verses:
+        start = len(val)
+        for k, token in enumerate(verse):
+            val.append(token)
+            prv.append(start + k - 1 if k > 0 else -1)
+            nxt.append(start + k + 1 if k < len(verse) - 1 else -1)
+
+    occurrences = defaultdict(set)  # bigram string -> ids of the left tokens where it occurs
+    for i in range(len(val)):
+        if nxt[i] != -1:
+            occurrences[val[i] + ' ' + val[nxt[i]]].add(i)
+
+    def heap_entry(bigram):
+        occ = occurrences[bigram]
+        return -len(occ), min(occ), bigram
+
+    heap = [heap_entry(b) for b in occurrences]
+    heapq.heapify(heap)
+
+    merges = []
+    while len(merges) < max_merges:
+        # Pop until we find an entry that matches the bigram's current count and first position
+        top_bigram = None
+        while heap:
+            neg_count, first, bigram = heapq.heappop(heap)
+            occ = occurrences.get(bigram)
+            if occ and len(occ) == -neg_count and min(occ) == first:
+                top_bigram = bigram
+                break
+        if top_bigram is None:  # no bigrams left
+            break
+        merges.append(top_bigram)
+
+        changed = set()
+
+        def remove(left):
+            bigram = val[left] + ' ' + val[nxt[left]]
+            occurrences[bigram].discard(left)
+            changed.add(bigram)
+
+        def add(left):
+            bigram = val[left] + ' ' + val[nxt[left]]
+            occurrences[bigram].add(left)
+            changed.add(bigram)
+
+        consumed = set()  # right-hand tokens merged away in this step
+        for left in sorted(occurrences[top_bigram]):
+            if left in consumed:  # same as join_words skipping i + 1 after a merge
+                continue
+            right = nxt[left]
+            before, after = prv[left], nxt[right]
+            # Remove the pairs that this merge destroys (using the old token values)
+            if before != -1:
+                remove(before)
+            remove(left)
+            if after != -1:
+                remove(right)
+            # Merge right into left
+            val[left] = val[left] + ' ' + val[right]
+            nxt[left] = after
+            if after != -1:
+                prv[after] = left
+            consumed.add(right)
+            # Add the pairs that the merge creates
+            if before != -1:
+                add(before)
+            if after != -1:
+                add(left)
+
+        for bigram in changed:
+            if occurrences[bigram]:
+                heapq.heappush(heap, heap_entry(bigram))
+            else:
+                del occurrences[bigram]
+    return merges
+
+
 #Largely the same as create_word_pasted sets; however, meant to be run on the training set so the order of merges can be recorded
 def get_merge_order(id_verses: dict, steps_to_save: set) -> dict:
     max_merges = max(steps_to_save)
-    book_id_merges = {}
-    for book_id, tokens in id_verses.items():
-        merges = []  # top bigram at every iteration
-        last_version = tokens.copy()
-        for n_joins in range(1, max_merges + 1):
-            last_version, top_bigram = replace_and_get_top_bigram(last_version)
-            if top_bigram is None:  # training set has no bigrams left
-                break
-            merges.append(top_bigram)
-        book_id_merges[book_id] = merges
-    return book_id_merges
+    return {book_id: learn_merges(tokens, max_merges) for book_id, tokens in id_verses.items()}
 
 
 def create_pasted_test_set(id_verses: dict, steps_to_save: set, id_merges: dict) -> dict:
@@ -156,11 +244,34 @@ def create_pasted_test_set(id_verses: dict, steps_to_save: set, id_merges: dict)
         last_version = tokens.copy()
         if 0 in steps_to_save:
             joined_verses[0] = tokens.copy()
+        # Index of which verses contain each token, so each merge only revisits verses that can contain it.
+        # Verses are never changed in place (a merged verse is replaced by a new list), so the shallow
+        # copies saved below stay valid.
+        token_verses = defaultdict(set)
+        for j, verse in enumerate(last_version):
+            for token in verse:
+                token_verses[token].add(j)
         for n_joins in range(1, max_merges + 1):
             if n_joins - 1 >= len(merges):  # Break in case train set is smaller than test set
                 break
             bigram = merges[n_joins - 1]
-            last_version = apply_merge(last_version, bigram)
+            # Merged tokens contain spaces, so try every split of the bigram into a left and a right token;
+            # only verses containing both can contain the bigram
+            candidates = set()
+            for k, char in enumerate(bigram):
+                if char == ' ':
+                    left, right = token_verses.get(bigram[:k]), token_verses.get(bigram[k + 1:])
+                    if left and right:
+                        candidates.update(left & right)
+            for j in candidates:
+                old_verse = last_version[j]
+                new_verse = apply_merge([old_verse], bigram)[0]
+                if len(new_verse) != len(old_verse):
+                    last_version[j] = new_verse
+                    for token in set(old_verse):
+                        token_verses[token].discard(j)
+                    for token in set(new_verse):
+                        token_verses[token].add(j)
             if n_joins in steps_to_save:
                 joined_verses[n_joins] = last_version.copy()
         book_id_versions[book_id] = joined_verses
